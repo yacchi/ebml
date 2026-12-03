@@ -191,6 +191,47 @@ func WithMetadataComplete(done func(pending *Fragment, completed parser.ElementI
 	return func(a *Assembler) { a.metadataComplete = done }
 }
 
+// WithClusterlessSegments makes a Segment that ends WITHOUT a Cluster visible: the
+// assembler emits exactly one Fragment for it, at the Segment's end, whose Cluster
+// and Blocks are nil and whose Segment is that Segment's retained tree.
+//
+// WHY. A Fragment is otherwise assembled per completed Cluster, so a Segment that
+// states something without carrying any media -- an in-band failure document whose
+// Segment holds only Tags, for instance -- yields nothing at all, and a consumer
+// cannot tell it from bytes that were never sent. This option carries that fact on
+// the event that already exists, a Fragment, and names no element: what the
+// Segment said is the caller's to read from its tree, with Values or any tree
+// accessor.
+//
+// It is OPT-IN, and without it behaviour is unchanged: a Segment with no Cluster
+// yields no Fragment, exactly as before. A caller that sets it must check Cluster
+// before giving meaning to a Cluster-based accessor: on a clusterless fragment
+// ClusterTimestamp, StartTime and EndTime return 0 and TrackPCM returns nil, which
+// are also the answers a real Cluster can give, so the zero values alone do not
+// say that there was no Cluster -- Cluster == nil does.
+//
+// "The Segment's end" is its EndNode, however it closed: its declared end, the
+// next top-level document beginning, or the end of input closing an unknown-size
+// Segment in Finalize. The fragment is emitted there directly, after any fragment
+// still held for its metadata and without consulting WithMetadataComplete, since
+// the Segment is over and its metadata can no longer grow. It is emitted even when
+// the Segment had no children at all. A Segment in which a Cluster opened never
+// yields one, whether that Cluster completed or was salvaged as Truncated.
+//
+// On a TRUNCATED input, a Segment that had no Cluster but in which at least one
+// direct child had been read completely is emitted by Finalize TOGETHER WITH the
+// structural error, the rule a salvaged Cluster follows: the error is still
+// returned and latched. Such a fragment has Truncated false, because Truncated
+// means that a Cluster never closed and there is none. Its Segment tree still
+// holds the child the cut fell inside, retained exactly as far as it was read --
+// a leaf with Truncated set and no payload, a master with the children that had
+// completed -- so the caller judges it by its shape. A cut before any direct
+// child completed yields no fragment, only the error. Recovery paths
+// (WithResync) never emit one, just as they never salvage an open Cluster.
+func WithClusterlessSegments() Option {
+	return func(a *Assembler) { a.clusterless = true }
+}
+
 // Assembler drives the streaming EBML cursor over a continuous Matroska byte
 // stream and assembles one Fragment per completed Cluster.
 //
@@ -216,6 +257,7 @@ type Assembler struct {
 	notify           func(offset int64, skipped int64, cause error)
 	skipContent      func(id parser.ElementID, offset int64, cause error)
 	metadataComplete func(pending *Fragment, completed parser.ElementID) bool
+	clusterless      bool
 
 	// c is the cursor being pulled; nil only while a resync is pending.
 	c *parser.Cursor
@@ -230,6 +272,11 @@ type Assembler struct {
 	segment *tree.Element
 	cluster *tree.Element
 	blocks  []*parser.SimpleBlock
+	// clusterSeen records that a Cluster opened as a direct child of the Segment,
+	// and childDone that some direct child of the Segment was read completely;
+	// together they decide whether WithClusterlessSegments emits for it.
+	clusterSeen bool
+	childDone   bool
 
 	// pending is the assembled fragment waiting for its Segment-level metadata to
 	// settle -- see WithMetadataComplete. At most one is ever held: the next
@@ -438,6 +485,12 @@ func (a *Assembler) salvage() []*Fragment {
 	// error's fault either, so it is handed over first and stream order holds.
 	a.release()
 	if a.cluster == nil {
+		// A Segment with no Cluster is salvaged only once something in it was read
+		// completely: a half-read first child states nothing a caller can rely on.
+		if a.clusterless && a.segment != nil && !a.clusterSeen && a.childDone {
+			a.emitClusterless()
+			a.resetSegment()
+		}
 		return a.emitted
 	}
 	a.emitted = append(a.emitted, &Fragment{
@@ -530,6 +583,7 @@ func (a *Assembler) master(n *parser.MasterNode) {
 		// metadata can belong to the fragment before it: the wait is over.
 		a.release()
 		a.cluster, a.blocks = el, nil
+		a.clusterSeen = true
 		el.SetRegistry(a.reg)
 	} else {
 		parent.AppendChild(el)
@@ -646,6 +700,9 @@ func (a *Assembler) end(n *parser.EndNode) error {
 		// The Segment is over, so no further metadata can arrive for the fragment
 		// it holds: this is one of the points where the wait ends by itself.
 		a.release()
+		if a.clusterless && !a.clusterSeen {
+			a.emitClusterless()
+		}
 		a.resetSegment()
 	default:
 		a.settle(n.ID())
@@ -657,14 +714,24 @@ func (a *Assembler) end(n *parser.EndNode) error {
 // metadata is complete, and releases it if so. It is consulted only for an element
 // that completed as a DIRECT child of the Segment -- which is what the open stack
 // says once the element has been popped -- because a Segment's own children are the
-// metadata a fragment's view is made of.
+// metadata a fragment's view is made of. Being the one place a direct child's
+// completion is seen, it also records that completion for WithClusterlessSegments.
 func (a *Assembler) settle(completed parser.ElementID) {
+	if a.segment != nil && a.top() == a.segment {
+		a.childDone = true
+	}
 	if a.pending == nil || a.metadataComplete == nil || a.top() != a.segment {
 		return
 	}
 	if a.metadataComplete(a.pending, completed) {
 		a.release()
 	}
+}
+
+// emitClusterless hands over the current Segment as a Fragment with no Cluster --
+// see WithClusterlessSegments.
+func (a *Assembler) emitClusterless() {
+	a.emitted = append(a.emitted, &Fragment{Segment: a.segment})
 }
 
 // release hands over the held fragment, if any, preserving stream order: it is
@@ -817,4 +884,5 @@ func (a *Assembler) top() *tree.Element {
 // keep their own references, so dropping these cannot affect them.
 func (a *Assembler) resetSegment() {
 	a.segment, a.cluster, a.blocks = nil, nil, nil
+	a.clusterSeen, a.childDone = false, false
 }

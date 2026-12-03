@@ -258,6 +258,20 @@ Recorded here so the ledger states what passes, not only what does not.
   produced is in
   [Pull shape and node lifetime](pull-and-lifetime.md#whatever-starts-a-pull-coroutine-publishes-the-way-to-release-it);
   a sweep found this is the repository's only `iter.Pull`/`iter.Pull2` use.
+* **`fragment.WithClusterlessSegments`, and `kvs.Reader` reporting the clusterless
+  failure** (KVS consumer report, 2026-12). Accepted on all three questions. (1)
+  It cannot be built on the exported surface: the Assembler never emits anything
+  for a Segment without a Cluster, so a consumer would have to re-parse the bytes
+  with a second cursor to find the tags. (2) It is no second spelling, since
+  nothing delivered the fact before. (3) The shape passes: it is an opt-in
+  `Option` that changes no error's terminality, so it is not a recovery option and
+  adds no third class; there is no callback and no notify. The fact rides on the
+  existing Fragment. `ext/fragment` names no tag, and the tag knowledge stays in
+  `integrations/kvs`. The option is opt-in because `Cluster != nil` was a
+  guarantee that existing consumers depend on. A `WithClusterlessNotify` or
+  callback shape was not considered acceptable, for the reason given in
+  [Pull shape and node lifetime](pull-and-lifetime.md#a-master-end-says-why-and-that-is-a-field-rather-than-a-channel):
+  a second channel is not how a missing fact is delivered.
 * **The two modules' version coupling, stated where a consumer looks** (round 5
   F14). Accepted as documentation and nothing else: `integrations/kvs` puts
   `ext/fragment` types in its exported signatures, so the pair is one unit of

@@ -1,5 +1,6 @@
 // Package fragment assembles a continuous Matroska byte stream into one Fragment
-// per completed Cluster.
+// per completed Cluster. WithClusterlessSegments additionally delivers a Segment
+// that ended without a Cluster, as a Fragment whose Cluster is nil.
 //
 // It is an optional convenience: see package ext for the policy that applies to
 // every package under ext/. In short, this package is built only on the exported
@@ -63,9 +64,11 @@
 //     with the epoch basis a KVS Cluster.Timestamp actually uses -- which is why
 //     this package's own durations read as decades on such a stream.
 //   - Reader.Next, which REPORTS the in-band StreamError carried by
-//     AWS_KINESISVIDEO_ERROR_CODE / AWS_KINESISVIDEO_ERROR_ID rather than merely
-//     making it available, so a stream stopped by a KMS-key error cannot be read
-//     as a clean end of stream.
+//     AWS_KINESISVIDEO_ERROR_CODE / AWS_KINESISVIDEO_ERROR_ID (GetMedia) or
+//     AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE / AWS_KINESISVIDEO_EXCEPTION_MESSAGE
+//     (GetMediaForFragmentList), including one sent in a document with no Cluster,
+//     rather than merely making it available, so a stream stopped by a KMS-key
+//     error cannot be read as a clean end of stream.
 //
 // Usage lives in go/README.md, "Amazon Kinesis Video Streams: the
 // integrations/kvs module", with a worked consumer in
@@ -122,6 +125,11 @@ type Fragment struct {
 	// It is a root of its own: Cluster.Parent() is nil, deliberately, because
 	// attaching it to Segment would accumulate every Cluster of a long
 	// multi-Cluster Segment in a tree that every Fragment of it shares.
+	//
+	// Cluster is nil only when WithClusterlessSegments is set, for a Segment that
+	// ended without a Cluster: the fragment then reports that Segment alone, and a
+	// Cluster-based accessor answers with its zero value rather than a fact about
+	// a Cluster, so check Cluster before giving that answer meaning.
 	Cluster *tree.Element
 
 	// Blocks holds every SimpleBlock of the Cluster, decoded with
@@ -132,6 +140,9 @@ type Fragment struct {
 	// reported to that option's notify, while the Cluster tree still carries the
 	// element -- so a fragment whose Blocks cover less than its Cluster's extent is
 	// exactly the case that notify announced.
+	//
+	// It is nil on a clusterless fragment (Cluster == nil), which has no Cluster
+	// to hold blocks.
 	Blocks []*parser.SimpleBlock
 
 	// Truncated marks a fragment SALVAGED from a stream that ended inside an
@@ -152,6 +163,11 @@ type Fragment struct {
 	// inside is retained with Truncated set and no payload, so the Cluster's shape
 	// still accounts for the bytes, while the block it would have decoded into is
 	// absent from Blocks.
+	//
+	// It is false on a clusterless fragment (Cluster == nil), including one that
+	// Finalize salvaged from a truncated input together with its error: there is
+	// no Cluster that failed to close. The error is what reports that cut, and the
+	// Segment tree shows where it fell.
 	Truncated bool
 }
 

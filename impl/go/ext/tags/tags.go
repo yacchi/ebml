@@ -19,8 +19,10 @@
 // rather than from the start of the stream -- read as elapsed media time it is
 // wrong by decades; and Reader.Next, which REPORTS the
 // in-band StreamError carried by AWS_KINESISVIDEO_ERROR_CODE /
-// AWS_KINESISVIDEO_ERROR_ID rather than merely making it available, so a stream
-// stopped by a KMS-key error cannot be read as a clean end of stream.
+// AWS_KINESISVIDEO_ERROR_ID (GetMedia) or AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE /
+// AWS_KINESISVIDEO_EXCEPTION_MESSAGE (GetMediaForFragmentList), including one sent
+// in a document with no Cluster, rather than merely making it available, so a
+// stream stopped by a KMS-key error cannot be read as a clean end of stream.
 //
 // Usage lives in go/README.md, "Amazon Kinesis Video Streams: the
 // integrations/kvs module"; go/integrations/doc.go gives the reason an
