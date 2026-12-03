@@ -612,8 +612,26 @@ func assertStreamError(t *testing.T, err error, code, message string) {
 	if !errors.As(err, &se) {
 		t.Fatalf("error = %v, want a *StreamError", err)
 	}
-	if se.Code != code || se.Message != message || se.ID != 0 {
-		t.Fatalf("StreamError = %+v, want code %q, message %q, id 0", *se, code, message)
+	if se.Code != code || se.Message != message || se.ID != 0 || !se.Exception {
+		t.Fatalf("StreamError = %+v, want code %q, message %q, id 0, Exception", *se, code, message)
+	}
+}
+
+// TestReaderClusterlessExceptionKeepsFragmentNumber covers the one fact a
+// document without a Cluster can only pass on through the error: Next never
+// hands that document over, so its fragment number has to travel on the
+// *StreamError.
+func TestReaderClusterlessExceptionKeepsFragmentNumber(t *testing.T) {
+	const number = "91343852333181432392682062607743920146264772747"
+	tags := append([]ebmltest.Node{tagNode(TagFragmentNumber, number)}, exceptionTags("404", "Fragment not found")...)
+	r := NewReader(bytes.NewReader(clusterlessDoc(0x30, tags...)))
+
+	_, err := readStream(t, r)
+	assertStreamError(t, err, "404", "Fragment not found")
+	var se *StreamError
+	errors.As(err, &se)
+	if se.FragmentNumber != number {
+		t.Fatalf("StreamError.FragmentNumber = %q, want %q", se.FragmentNumber, number)
 	}
 }
 

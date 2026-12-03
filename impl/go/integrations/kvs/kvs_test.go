@@ -56,10 +56,11 @@ func TestDescribeErrorID(t *testing.T) {
 
 func TestMetadataErr(t *testing.T) {
 	tests := []struct {
-		name    string
-		tags    map[string]string
-		want    *StreamError
-		wantMsg string
+		name     string
+		tags     map[string]string
+		fragment string
+		want     *StreamError
+		wantMsg  string
 	}{
 		{
 			name: "GetMedia error code and ID",
@@ -74,17 +75,17 @@ func TestMetadataErr(t *testing.T) {
 		{
 			name: "GetMediaForFragmentList exception with message",
 			tags: map[string]string{TagExceptionErrorCode: "404", TagExceptionMessage: "Fragment not found"},
-			want: &StreamError{Code: "404", Message: "Fragment not found"},
+			want: &StreamError{Code: "404", Message: "Fragment not found", Exception: true},
 		},
 		{
 			name: "GetMediaForFragmentList exception without message",
 			tags: map[string]string{TagExceptionErrorCode: "404"},
-			want: &StreamError{Code: "404"},
+			want: &StreamError{Code: "404", Exception: true},
 		},
 		{
 			name: "GetMediaForFragmentList exception with empty code",
 			tags: map[string]string{TagExceptionErrorCode: ""},
-			want: &StreamError{Code: ""},
+			want: &StreamError{Code: "", Exception: true},
 		},
 		{
 			name: "GetMedia takes precedence over GetMediaForFragmentList",
@@ -97,6 +98,18 @@ func TestMetadataErr(t *testing.T) {
 			want: &StreamError{Code: "Requested fragment is not found", ID: 4000},
 		},
 		{
+			name:     "GetMedia error carries the document's fragment number",
+			tags:     map[string]string{TagErrorCode: "failure", TagErrorID: "5000"},
+			fragment: "91343852333181432392682062607743920146264772747",
+			want:     &StreamError{Code: "failure", ID: 5000, FragmentNumber: "91343852333181432392682062607743920146264772747"},
+		},
+		{
+			name:     "GetMediaForFragmentList exception carries the document's fragment number",
+			tags:     map[string]string{TagExceptionErrorCode: "404"},
+			fragment: "91343852333181432392682062607743920146264772747",
+			want:     &StreamError{Code: "404", Exception: true, FragmentNumber: "91343852333181432392682062607743920146264772747"},
+		},
+		{
 			name: "no error tags",
 			tags: map[string]string{},
 			want: nil,
@@ -105,7 +118,7 @@ func TestMetadataErr(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			err := Metadata{Tags: test.tags}.Err()
+			err := Metadata{FragmentNumber: test.fragment, Tags: test.tags}.Err()
 			if test.want == nil {
 				if err != nil {
 					t.Fatalf("Err() = %#v, want nil", err)

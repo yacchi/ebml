@@ -136,7 +136,8 @@ no channel is opened beside it. This is the pattern in
 a missing fact belongs on the event that already reports the thing it is about.
 `kvs.Reader` always enables the option, so `Next` reports that failure as well.
 Because there is no fragment to hand over, `Next` returns the `*StreamError`
-directly, with a nil fragment and a zero `Metadata`. It is sticky, and it comes
+directly, with a nil fragment and a zero `Metadata`; the document's fragment
+number travels on the error as `StreamError.FragmentNumber`. It is sticky, and it comes
 after every fragment that preceded it. A clusterless document with no error in
 it is skipped.
 

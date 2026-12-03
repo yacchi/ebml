@@ -103,11 +103,22 @@ type Metadata struct {
 // ID is 0 for a GetMediaForFragmentList failure, and also for a GetMedia failure
 // without AWS_KINESISVIDEO_ERROR_ID. Message is set only from
 // AWS_KINESISVIDEO_EXCEPTION_MESSAGE: it is empty for GetMedia, and empty when
-// that tag is absent.
+// that tag is absent. ID alone therefore cannot tell the two APIs apart;
+// Exception does.
 type StreamError struct {
 	Code    string
 	ID      int
 	Message string
+
+	// Exception is true when the failure came from the GetMediaForFragmentList
+	// pair (AWS_KINESISVIDEO_EXCEPTION_*), and false for the GetMedia pair.
+	Exception bool
+
+	// FragmentNumber is AWS_KINESISVIDEO_FRAGMENT_NUMBER of the document that
+	// carried the failure, or "" when that document had none. It is the only
+	// place the number survives for a document without a Cluster, which
+	// Reader.Next never hands over as a fragment.
+	FragmentNumber string
 }
 
 func (e *StreamError) Error() string {
@@ -160,10 +171,15 @@ func DescribeErrorID(id int) string {
 func (m Metadata) Err() error {
 	if code, ok := m.Tags[TagErrorCode]; ok {
 		id, _ := strconv.Atoi(m.Tags[TagErrorID])
-		return &StreamError{Code: code, ID: id}
+		return &StreamError{Code: code, ID: id, FragmentNumber: m.FragmentNumber}
 	}
 	if code, ok := m.Tags[TagExceptionErrorCode]; ok {
-		return &StreamError{Code: code, Message: m.Tags[TagExceptionMessage]}
+		return &StreamError{
+			Code:           code,
+			Message:        m.Tags[TagExceptionMessage],
+			Exception:      true,
+			FragmentNumber: m.FragmentNumber,
+		}
 	}
 	return nil
 }

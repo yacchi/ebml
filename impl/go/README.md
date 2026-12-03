@@ -829,10 +829,12 @@ The `StreamError` fields are:
 - `Code`: the GetMedia `ERROR_CODE`, or the GetMediaForFragmentList `EXCEPTION_ERROR_CODE`.
 - `ID`: the GetMedia `ERROR_ID`. It is 0 for a GetMediaForFragmentList failure, and also when the GetMedia tag is absent.
 - `Message`: the `AWS_KINESISVIDEO_EXCEPTION_MESSAGE` value. It is empty for GetMedia, and it may be empty for GetMediaForFragmentList.
+- `Exception`: true when the failure came from the GetMediaForFragmentList pair, false for the GetMedia pair.
+- `FragmentNumber`: the `AWS_KINESISVIDEO_FRAGMENT_NUMBER` of the document that carried the failure, or empty. For a clusterless document this is the only place the number survives, since `Next` returns a zero `Metadata`.
 
-The fields are read with `errors.As`. `ID` and `Message` are evidence, not a
-discriminator between the two APIs: both are zero or empty when their tag is
-absent.
+The fields are read with `errors.As`. Use `Exception` to tell the two APIs
+apart: `ID` and `Message` are evidence, not a discriminator, because both are
+zero or empty when their tag is absent.
 
 ```go
 import (
