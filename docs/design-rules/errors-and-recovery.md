@@ -123,9 +123,31 @@ request on the request's own ground: `if err != nil { break }` must never drop a
 fragment, which is the rule the truncated tail already follows.
 
 `Metadata.Err()` stays, for reading the failure off one fragment; it is no
-longer how one DISCOVERS it. What this cannot report is stated where it is
-offered: error tags in a document that assembles no `Cluster` yield no fragment,
-so `Next` never sees them.
+longer how one DISCOVERS it.
+
+GetMediaForFragmentList states a failure through
+`AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE` and `AWS_KINESISVIDEO_EXCEPTION_MESSAGE`,
+and it sometimes does so in a document with no `Cluster`. The core's opt-in
+`fragment.WithClusterlessSegments()` delivers a `Segment` that ended without a
+`Cluster` as one `Fragment` whose `Cluster` and `Blocks` are nil, rather than
+dropping it. The fact rides on the event that already exists, the Fragment, and
+no channel is opened beside it. This is the pattern in
+[Pull shape and node lifetime](pull-and-lifetime.md#a-master-end-says-why-and-that-is-a-field-rather-than-a-channel):
+a missing fact belongs on the event that already reports the thing it is about.
+`kvs.Reader` always enables the option, so `Next` reports that failure as well.
+Because there is no fragment to hand over, `Next` returns the `*StreamError`
+directly, with a nil fragment and a zero `Metadata`. It is sticky, and it comes
+after every fragment that preceded it. A clusterless document with no error in
+it is skipped.
+
+The truncated-tail salvage order applies to a clusterless `Segment` too. If the
+input is cut after a direct child of the `Segment` completed, that Fragment is
+delivered together with the structural error. `Truncated` stays false, because
+there was no `Cluster` to be open.
+
+The option is opt-in in the core because of the default contract every existing
+consumer relies on: one `Fragment` per completed `Cluster`, where `Cluster` is
+never nil. That contract must not change.
 
 ## A Fragment is delivered once its metadata has settled
 

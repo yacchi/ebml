@@ -28,18 +28,24 @@ import (
 	"github.com/yacchi/ebml/impl/go/parser"
 )
 
-// The SimpleTag names GetMedia adds to every chunk it returns, and the two it
-// adds only when the stream stops on an error. They are ordinary Matroska tags:
-// ext/fragment reads them without knowing any of this, and naming them is what
-// this package is for.
+// The SimpleTag names KVS writes into the metadata of the fragment stream. They
+// are ordinary Matroska tags: ext/fragment reads them without knowing any of
+// this, and naming them is what this package is for.
+//
+// The first five are GetMedia's per-chunk tags, added to every chunk it returns.
+// TagErrorCode and TagErrorID are what GetMedia adds when it stops on an error.
+// TagExceptionErrorCode and TagExceptionMessage are what GetMediaForFragmentList
+// writes when it fails, possibly in a document with no Cluster.
 const (
-	TagContinuationToken = "AWS_KINESISVIDEO_CONTINUATION_TOKEN"
-	TagMillisBehindNow   = "AWS_KINESISVIDEO_MILLIS_BEHIND_NOW"
-	TagFragmentNumber    = "AWS_KINESISVIDEO_FRAGMENT_NUMBER"
-	TagServerTimestamp   = "AWS_KINESISVIDEO_SERVER_TIMESTAMP"
-	TagProducerTimestamp = "AWS_KINESISVIDEO_PRODUCER_TIMESTAMP"
-	TagErrorCode         = "AWS_KINESISVIDEO_ERROR_CODE"
-	TagErrorID           = "AWS_KINESISVIDEO_ERROR_ID"
+	TagContinuationToken  = "AWS_KINESISVIDEO_CONTINUATION_TOKEN"
+	TagMillisBehindNow    = "AWS_KINESISVIDEO_MILLIS_BEHIND_NOW"
+	TagFragmentNumber     = "AWS_KINESISVIDEO_FRAGMENT_NUMBER"
+	TagServerTimestamp    = "AWS_KINESISVIDEO_SERVER_TIMESTAMP"
+	TagProducerTimestamp  = "AWS_KINESISVIDEO_PRODUCER_TIMESTAMP"
+	TagErrorCode          = "AWS_KINESISVIDEO_ERROR_CODE"
+	TagErrorID            = "AWS_KINESISVIDEO_ERROR_ID"
+	TagExceptionErrorCode = "AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE"
+	TagExceptionMessage   = "AWS_KINESISVIDEO_EXCEPTION_MESSAGE"
 )
 
 // MetadataComplete reports that a pending fragment's Segment-level metadata is
@@ -88,18 +94,33 @@ type Metadata struct {
 	Tags              map[string]string
 }
 
-// StreamError is the in-band failure GetMedia reports through
-// AWS_KINESISVIDEO_ERROR_CODE and AWS_KINESISVIDEO_ERROR_ID.
+// StreamError is the in-band failure reported by a KVS fragment stream. It is
+// either the failure GetMedia reports through AWS_KINESISVIDEO_ERROR_CODE and
+// AWS_KINESISVIDEO_ERROR_ID, or the failure GetMediaForFragmentList reports
+// through AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE and
+// AWS_KINESISVIDEO_EXCEPTION_MESSAGE.
+//
+// ID is 0 for a GetMediaForFragmentList failure, and also for a GetMedia failure
+// without AWS_KINESISVIDEO_ERROR_ID. Message is set only from
+// AWS_KINESISVIDEO_EXCEPTION_MESSAGE: it is empty for GetMedia, and empty when
+// that tag is absent.
 type StreamError struct {
-	Code string
-	ID   int
+	Code    string
+	ID      int
+	Message string
 }
 
 func (e *StreamError) Error() string {
+	var s string
 	if e.ID == 0 {
-		return fmt.Sprintf("kvs: stream error: %s", e.Code)
+		s = fmt.Sprintf("kvs: stream error: %s", e.Code)
+	} else {
+		s = fmt.Sprintf("kvs: stream error %d: %s", e.ID, e.Code)
 	}
-	return fmt.Sprintf("kvs: stream error %d: %s", e.ID, e.Code)
+	if e.Message != "" {
+		s += ": " + e.Message
+	}
+	return s
 }
 
 var errorDescriptions = map[int]string{
@@ -121,20 +142,30 @@ func DescribeErrorID(id int) string {
 	return errorDescriptions[id]
 }
 
-// Err reports the in-band GetMedia error this fragment carries, or nil.
-// It returns non-nil whenever AWS_KINESISVIDEO_ERROR_CODE is present, even
-// if AWS_KINESISVIDEO_ERROR_ID is missing.
+// Err reports the in-band failure this fragment carries, or nil.
+//
+// The tags belong to two APIs. GetMedia reports a failure through
+// AWS_KINESISVIDEO_ERROR_CODE and AWS_KINESISVIDEO_ERROR_ID; GetMediaForFragmentList
+// reports one through AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE and
+// AWS_KINESISVIDEO_EXCEPTION_MESSAGE. When both pairs are present, the GetMedia
+// pair takes precedence and the GetMediaForFragmentList pair is ignored.
+//
+// Err returns non-nil whenever AWS_KINESISVIDEO_ERROR_CODE is present, even if
+// AWS_KINESISVIDEO_ERROR_ID is missing. Otherwise it returns non-nil whenever
+// AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE is present, even with an empty value.
 //
 // A Reader caller need not call it to be told: Reader.Next reports the same
 // failure itself, right after the fragment that carried it. This is for reading
 // the failure off one fragment, not for discovering it.
 func (m Metadata) Err() error {
-	code, ok := m.Tags[TagErrorCode]
-	if !ok {
-		return nil
+	if code, ok := m.Tags[TagErrorCode]; ok {
+		id, _ := strconv.Atoi(m.Tags[TagErrorID])
+		return &StreamError{Code: code, ID: id}
 	}
-	id, _ := strconv.Atoi(m.Tags[TagErrorID])
-	return &StreamError{Code: code, ID: id}
+	if code, ok := m.Tags[TagExceptionErrorCode]; ok {
+		return &StreamError{Code: code, Message: m.Tags[TagExceptionMessage]}
+	}
+	return nil
 }
 
 // ParseTimestamp converts an AWS_KINESISVIDEO_PRODUCER_TIMESTAMP or

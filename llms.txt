@@ -64,7 +64,9 @@ copies drift apart.
   `MetadataComplete`, the wall-clock accessors for a `Cluster.Timestamp` that
   counts from the Unix epoch rather than from the start of the stream, and a
   `Reader.Next` that REPORTS the in-band failure GetMedia states as
-  `AWS_KINESISVIDEO_ERROR_CODE`. A consumer who reimplements these by hand
+  `AWS_KINESISVIDEO_ERROR_CODE` and the one GetMediaForFragmentList states as
+  `AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE`, including one in a document with no
+  `Cluster`. A consumer who reimplements these by hand
   usually misses that last one, and then a stream stopped by a KMS-key error
   reads as a clean end of stream.
 - [impl/go/integrations/kvs/examples/getmedia](impl/go/integrations/kvs/examples/getmedia):

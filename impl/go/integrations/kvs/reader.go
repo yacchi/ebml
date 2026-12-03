@@ -64,6 +64,9 @@ type Reader struct {
 // THE RETURNED READER OWNS A COROUTINE, so a caller that may stop reading before
 // Next reports EOF or an error defers Close. On a live GetMedia stream that is
 // the normal termination and not an exotic path.
+//
+// A document with no Cluster is never delivered as a fragment. Its only use here is
+// the in-band failure it may state, which Next reports; a clean one is skipped.
 func NewReader(r io.Reader, opts ...Option) *Reader {
 	// A zero bufferSize means "unset": NewReaderSize supplies the default, so the
 	// number lives in exactly one place.
@@ -81,8 +84,15 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 	// MetadataComplete comes FIRST so a caller's own WithMetadataComplete overrides
 	// it: this package knows the KVS layout, and passing that knowledge on is what it
 	// is for, but it is not a decision the caller may not revisit.
-	asmOpts := append([]fragment.Option{fragment.WithMetadataComplete(MetadataComplete)},
-		o.assemblerOptions...)
+	//
+	// WithClusterlessSegments is always on, and no caller option can turn it off: it is
+	// a setter with no value. An in-band failure from GetMediaForFragmentList may arrive
+	// in a document with no Cluster, and this Reader must report it, which needs the
+	// assembler to surface that document at all.
+	asmOpts := append([]fragment.Option{
+		fragment.WithMetadataComplete(MetadataComplete),
+		fragment.WithClusterlessSegments(),
+	}, o.assemblerOptions...)
 	src := fragment.NewReaderSize(r, o.bufferSize, asmOpts...)
 	next, stop := iter.Pull2(src.Fragments())
 	return &Reader{
@@ -97,7 +107,8 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 // and only io.EOF, when the stream ended cleanly.
 //
 // AN IN-BAND FAILURE IS REPORTED, NEVER MERELY AVAILABLE. When a fragment carries
-// AWS_KINESISVIDEO_ERROR_CODE, Next hands that fragment over first and then
+// AWS_KINESISVIDEO_ERROR_CODE (GetMedia) or AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE
+// (GetMediaForFragmentList), Next hands that fragment over first and then
 // returns the *StreamError, which is sticky; the stream is not read further,
 // because GetMedia sends nothing after the error it reports. There is no option
 // to disable this and none to enable it: a stream KVS stopped on an error must
@@ -105,9 +116,11 @@ func NewReader(r io.Reader, opts ...Option) *Reader {
 // Metadata.Err" amounted to. Metadata.Err still answers for the fragment itself,
 // for a caller that wants the failure alongside the document that carried it.
 //
-// The one shape this cannot report is an error KVS sends with no Cluster of its
-// own: fragments are what this Reader delivers, so error tags arriving in a
-// document that assembles no fragment are not seen here.
+// A failure in a document with no Cluster IS reported too. GetMediaForFragmentList
+// can state one there, and such a document assembles no fragment, so there is
+// nothing to hand over first: Next returns the *StreamError directly, with a nil
+// fragment and a zero Metadata. A document with no Cluster and no error is skipped
+// silently, and Next moves on to the next one.
 //
 // A FAILURE NEVER DISCARDS THE FRAGMENTS THAT PRECEDED IT -- including, at EOF,
 // the Cluster that a stream cut mid-element left open, which arrives marked
@@ -127,30 +140,48 @@ func (r *Reader) Next() (*fragment.Fragment, Metadata, error) {
 	if r.returnedEOF {
 		return nil, zero, io.EOF
 	}
-	f, err, ok := r.next()
-	if !ok {
-		// The iterator ended, which is the clean end of the input: everything it had
-		// assembled has already been handed over.
-		r.stop()
-		r.returnedEOF = true
-		return nil, zero, io.EOF
+	// A clusterless document never leaves this loop as a fragment. It is consumed here
+	// and only its error, if it states one, leaves the call. This is a loop rather than
+	// a recursive call because a stream may carry any number of clean clusterless
+	// documents in a row.
+	for {
+		f, err, ok := r.next()
+		if !ok {
+			// The iterator ended, which is the clean end of the input: everything it had
+			// assembled has already been handed over.
+			r.stop()
+			r.returnedEOF = true
+			return nil, zero, io.EOF
+		}
+		if err != nil {
+			r.sticky = err
+			r.stop()
+			return nil, zero, err
+		}
+		m := r.metadata(f)
+		if f.Cluster == nil {
+			// The document has no fragment to hand over, so a failure in it is returned
+			// directly. It is latched all the same, for the same reason as below: the
+			// stream is not read further once it has been stated.
+			streamErr := m.Err()
+			if streamErr == nil {
+				continue
+			}
+			r.sticky = streamErr
+			r.stop()
+			return nil, zero, streamErr
+		}
+		if streamErr := m.Err(); streamErr != nil {
+			// GetMedia has reported a failure in-band and this document is the last one
+			// it will send, so the pull is stopped here. The error is LATCHED rather than
+			// returned with the fragment: a caller that leaves the loop on a non-nil
+			// error has then already received every fragment, including this one, which
+			// is the ordering the truncated tail uses for the same reason.
+			r.sticky = streamErr
+			r.stop()
+		}
+		return f, m, nil
 	}
-	if err != nil {
-		r.sticky = err
-		r.stop()
-		return nil, zero, err
-	}
-	m := r.metadata(f)
-	if streamErr := m.Err(); streamErr != nil {
-		// GetMedia has reported a failure in-band and this document is the last one
-		// it will send, so the pull is stopped here. The error is LATCHED rather than
-		// returned with the fragment: a caller that leaves the loop on a non-nil
-		// error has then already received every fragment, including this one, which
-		// is the ordering the truncated tail uses for the same reason.
-		r.sticky = streamErr
-		r.stop()
-	}
-	return f, m, nil
 }
 
 // Close releases the pull coroutine Next drives. It returns a nil error always,

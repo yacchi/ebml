@@ -52,13 +52,18 @@ func TestNamesTheCorePackageDocsPointAt(t *testing.T) {
 	pinType[func(*fragment.Fragment, *parser.SimpleBlock) time.Time](kvs.BlockTime)
 
 	// ext/fragment and ext/tags: "Reader.Next, which REPORTS the in-band
-	// StreamError carried by AWS_KINESISVIDEO_ERROR_CODE / _ERROR_ID."
+	// StreamError carried by AWS_KINESISVIDEO_ERROR_CODE / _ERROR_ID" and
+	// "AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE / AWS_KINESISVIDEO_EXCEPTION_MESSAGE".
 	r := kvs.NewReader(strings.NewReader(""))
 	pinType[func() (*fragment.Fragment, kvs.Metadata, error)](r.Next)
 	pinType[error](&kvs.StreamError{})
 	if kvs.TagErrorCode != "AWS_KINESISVIDEO_ERROR_CODE" || kvs.TagErrorID != "AWS_KINESISVIDEO_ERROR_ID" {
 		t.Errorf("the error tag names the core package docs spell out have changed: %q / %q",
 			kvs.TagErrorCode, kvs.TagErrorID)
+	}
+	if kvs.TagExceptionErrorCode != "AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE" || kvs.TagExceptionMessage != "AWS_KINESISVIDEO_EXCEPTION_MESSAGE" {
+		t.Errorf("the exception tag names the core package docs spell out have changed: %q / %q",
+			kvs.TagExceptionErrorCode, kvs.TagExceptionMessage)
 	}
 
 	// ext/tags: "Reader's per-key tag inheritance ... switched off by

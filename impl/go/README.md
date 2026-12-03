@@ -603,6 +603,14 @@ opt-in and each terminal by default:
 | `WithResync` | Structural (`parser.IsStructural(err)`) | Scans forward for the next top-level element ID, drops everything up to it, resets Segment state, resumes |
 | `WithSkipContentErrors` | Content (`*parser.ContentError`) | Drops the offending element only, keeps and emits the Fragment with the rest, scans nothing |
 
+`WithClusterlessSegments` is not an error-class option, and it changes no error's
+terminality. It is opt-in. Without it, a Segment that ends without a `Cluster`
+yields no Fragment, and `Cluster != nil` holds for every Fragment. With it, such a
+Segment yields exactly one Fragment, with `Cluster` and `Blocks` nil and its
+Segment tree carrying what the Segment said. A truncated input whose Segment had a
+completed direct child delivers that Fragment with the structural error, and
+`Truncated` stays false.
+
 `WithResync` is the only byte-scanning path; normal boundaries are structural. A
 content error, such as a `SimpleBlock` that will not decode, is returned from
 `Feed` unchanged even with `WithResync` set: it scans nothing, resets no Segment
@@ -806,11 +814,54 @@ The one constraint is `iter.Pull2`'s: `Close` must not run concurrently with
 
 ### In-band stream errors
 
-GetMedia reports a failure inside the stream, as
-`AWS_KINESISVIDEO_ERROR_CODE`/`_ERROR_ID` tags on a fragment, rather than by
-cutting the connection. `Next` **reports** it: the fragment carrying the tags is
-handed over first, then the next call returns a `*kvs.StreamError`, which is
-sticky. There is no option either way.
+Both APIs report a failure inside the stream rather than by cutting the
+connection. GetMedia uses `AWS_KINESISVIDEO_ERROR_CODE`/`_ERROR_ID` tags on a
+fragment. GetMediaForFragmentList uses `AWS_KINESISVIDEO_EXCEPTION_ERROR_CODE`/
+`_EXCEPTION_MESSAGE`, and it can state one in a document with no `Cluster`. `Next`
+**reports** both. When a fragment carries the tags, it is handed over first, and
+the next call returns a `*kvs.StreamError`, which is sticky. When the document
+has no `Cluster`, there is no fragment to hand over, so `Next` returns the
+`*kvs.StreamError` directly, with a nil fragment and a zero `Metadata`. A
+clusterless document with no error is skipped. There is no option either way.
+
+The `StreamError` fields are:
+
+- `Code`: the GetMedia `ERROR_CODE`, or the GetMediaForFragmentList `EXCEPTION_ERROR_CODE`.
+- `ID`: the GetMedia `ERROR_ID`. It is 0 for a GetMediaForFragmentList failure, and also when the GetMedia tag is absent.
+- `Message`: the `AWS_KINESISVIDEO_EXCEPTION_MESSAGE` value. It is empty for GetMedia, and it may be empty for GetMediaForFragmentList.
+
+The fields are read with `errors.As`. `ID` and `Message` are evidence, not a
+discriminator between the two APIs: both are zero or empty when their tag is
+absent.
+
+```go
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/yacchi/ebml/impl/go/integrations/kvs"
+)
+
+func consume() error {
+	r := kvs.NewReader(os.Stdin)
+	defer r.Close()
+	for {
+		_, _, err := r.Next()
+		if err == io.EOF {
+			return nil
+		}
+		var se *kvs.StreamError
+		if errors.As(err, &se) {
+			return fmt.Errorf("stream error %q (id %d): %s", se.Code, se.ID, se.Message)
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+```
 
 The alternative — leaving it to the caller to ask `Metadata.Err()` — was
 rejected because forgetting to ask makes a stream that KVS stopped on an error
@@ -819,9 +870,6 @@ class of silent failure. `Metadata.Err()` remains for reading the failure off on
 fragment. The error follows its fragment rather than accompanying it so that
 `if err != nil { break }` cannot drop data, which is the ordering the truncated
 tail already uses.
-
-One shape stays outside this: error tags in a document that assembles no
-`Cluster` produce no fragment, so `Next` never sees them.
 
 ### Finite input
 

@@ -1,6 +1,7 @@
 package kvs
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -54,17 +55,119 @@ func TestDescribeErrorID(t *testing.T) {
 }
 
 func TestMetadataErr(t *testing.T) {
-	m := Metadata{Tags: map[string]string{TagErrorCode: "Requested fragment is not found", TagErrorID: "4000"}}
-	err, ok := m.Err().(*StreamError)
-	if !ok || err.Code != "Requested fragment is not found" || err.ID != 4000 {
-		t.Fatalf("Err() = %#v, want typed 4000 error", m.Err())
+	tests := []struct {
+		name    string
+		tags    map[string]string
+		want    *StreamError
+		wantMsg string
+	}{
+		{
+			name: "GetMedia error code and ID",
+			tags: map[string]string{TagErrorCode: "Requested fragment is not found", TagErrorID: "4000"},
+			want: &StreamError{Code: "Requested fragment is not found", ID: 4000},
+		},
+		{
+			name: "GetMedia error code without ID",
+			tags: map[string]string{TagErrorCode: "failure"},
+			want: &StreamError{Code: "failure"},
+		},
+		{
+			name: "GetMediaForFragmentList exception with message",
+			tags: map[string]string{TagExceptionErrorCode: "404", TagExceptionMessage: "Fragment not found"},
+			want: &StreamError{Code: "404", Message: "Fragment not found"},
+		},
+		{
+			name: "GetMediaForFragmentList exception without message",
+			tags: map[string]string{TagExceptionErrorCode: "404"},
+			want: &StreamError{Code: "404"},
+		},
+		{
+			name: "GetMediaForFragmentList exception with empty code",
+			tags: map[string]string{TagExceptionErrorCode: ""},
+			want: &StreamError{Code: ""},
+		},
+		{
+			name: "GetMedia takes precedence over GetMediaForFragmentList",
+			tags: map[string]string{
+				TagErrorCode:          "Requested fragment is not found",
+				TagErrorID:            "4000",
+				TagExceptionErrorCode: "404",
+				TagExceptionMessage:   "Fragment not found",
+			},
+			want: &StreamError{Code: "Requested fragment is not found", ID: 4000},
+		},
+		{
+			name: "no error tags",
+			tags: map[string]string{},
+			want: nil,
+		},
 	}
-	m = Metadata{Tags: map[string]string{TagErrorCode: "failure"}}
-	err, ok = m.Err().(*StreamError)
-	if !ok || err.ID != 0 {
-		t.Fatalf("Err() = %#v, want ID 0", m.Err())
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			err := Metadata{Tags: test.tags}.Err()
+			if test.want == nil {
+				if err != nil {
+					t.Fatalf("Err() = %#v, want nil", err)
+				}
+				return
+			}
+			got, ok := err.(*StreamError)
+			if !ok {
+				t.Fatalf("Err() = %#v, want *StreamError", err)
+			}
+			if *got != *test.want {
+				t.Errorf("Err() = %+v, want %+v", *got, *test.want)
+			}
+		})
 	}
-	if (Metadata{Tags: map[string]string{}}).Err() != nil {
-		t.Fatal("Err() without code tag is non-nil")
+}
+
+func TestStreamErrorError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  *StreamError
+		want string
+	}{
+		{
+			name: "GetMedia code and ID",
+			err:  &StreamError{Code: "Requested fragment is not found", ID: 4000},
+			want: "kvs: stream error 4000: Requested fragment is not found",
+		},
+		{
+			name: "GetMedia code without ID",
+			err:  &StreamError{Code: "failure"},
+			want: "kvs: stream error: failure",
+		},
+		{
+			name: "exception with message",
+			err:  &StreamError{Code: "404", Message: "Fragment not found"},
+			want: "kvs: stream error: 404: Fragment not found",
+		},
+		{
+			name: "exception without message",
+			err:  &StreamError{Code: "404"},
+			want: "kvs: stream error: 404",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := test.err.Error(); got != test.want {
+				t.Errorf("Error() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestMetadataErrAs(t *testing.T) {
+	t.Parallel()
+	err := Metadata{Tags: map[string]string{TagExceptionErrorCode: "404"}}.Err()
+	var se *StreamError
+	if !errors.As(err, &se) {
+		t.Fatalf("errors.As(%v, *StreamError) = false", err)
+	}
+	if se.Code != "404" {
+		t.Errorf("Code = %q, want 404", se.Code)
 	}
 }

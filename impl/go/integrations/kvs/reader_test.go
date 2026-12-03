@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"reflect"
 	"runtime"
 	"slices"
 	"testing"
@@ -539,4 +540,244 @@ func TestReaderStreamErrorFragmentStillCarriesMetadata(t *testing.T) {
 	if m.Err() == nil {
 		t.Fatal("Metadata.Err() = nil on the fragment carrying the error tags")
 	}
+}
+
+// tagNode is one SimpleTag, the shape every KVS metadata tag takes.
+func tagNode(name, value string) ebmltest.Node {
+	return ebmltest.Master(matroska.IDSimpleTag,
+		ebmltest.UTF8(matroska.IDTagName, name),
+		ebmltest.UTF8(matroska.IDTagString, value))
+}
+
+// exceptionTags is the failure GetMediaForFragmentList states in-band.
+func exceptionTags(code, message string) []ebmltest.Node {
+	return []ebmltest.Node{tagNode(TagExceptionErrorCode, code), tagNode(TagExceptionMessage, message)}
+}
+
+// clusterlessDoc is a document whose Segment holds Tags and no Cluster, which is
+// what a failure before any media looks like on the wire.
+func clusterlessDoc(seed byte, tags ...ebmltest.Node) []byte {
+	return ebmltest.Encode(
+		ebmltest.Master(matroska.IDEBML, ebmltest.Uint(matroska.IDEBMLVersion, 1)),
+		ebmltest.UnknownMaster(matroska.IDSegment,
+			ebmltest.Master(matroska.IDInfo,
+				ebmltest.Leaf(matroska.IDSegmentUUID, bytes.Repeat([]byte{seed}, 16))),
+			ebmltest.Master(matroska.IDTags, ebmltest.Master(matroska.IDTag, tags...)),
+		),
+	)
+}
+
+// exceptionClusterDoc is the same document with one Cluster after its Tags, so
+// it assembles a fragment that carries the failure.
+func exceptionClusterDoc(seed byte, tags ...ebmltest.Node) []byte {
+	return ebmltest.Encode(
+		ebmltest.Master(matroska.IDEBML, ebmltest.Uint(matroska.IDEBMLVersion, 1)),
+		ebmltest.UnknownMaster(matroska.IDSegment,
+			ebmltest.Master(matroska.IDInfo,
+				ebmltest.Leaf(matroska.IDSegmentUUID, bytes.Repeat([]byte{seed}, 16))),
+			ebmltest.Master(matroska.IDTags, ebmltest.Master(matroska.IDTag, tags...)),
+			ebmltest.UnknownMaster(matroska.IDCluster,
+				ebmltest.Uint(matroska.IDTimestamp, 0),
+				ebmltest.Leaf(matroska.IDSimpleBlock, []byte{0x81, 0, 0, 0, 0x11}),
+			),
+		),
+	)
+}
+
+// readStream reads r to its end and returns the FragmentNumber of every fragment
+// delivered, with the error that ended the stream. It fails the test if a Next
+// hands over a fragment without a Cluster, or returns a fragment alongside an
+// error or a non-zero Metadata, so every caller checks those rules at once.
+func readStream(t *testing.T, r *Reader) ([]string, error) {
+	t.Helper()
+	var numbers []string
+	for {
+		f, m, err := r.Next()
+		if err != nil {
+			if f != nil || !reflect.ValueOf(m).IsZero() {
+				t.Fatalf("Next returned %v with fragment %v and metadata %+v", err, f, m)
+			}
+			return numbers, err
+		}
+		if f == nil || f.Cluster == nil {
+			t.Fatalf("Next delivered a fragment without a Cluster (fragment number %q)", m.FragmentNumber)
+		}
+		numbers = append(numbers, m.FragmentNumber)
+	}
+}
+
+func assertStreamError(t *testing.T, err error, code, message string) {
+	t.Helper()
+	var se *StreamError
+	if !errors.As(err, &se) {
+		t.Fatalf("error = %v, want a *StreamError", err)
+	}
+	if se.Code != code || se.Message != message || se.ID != 0 {
+		t.Fatalf("StreamError = %+v, want code %q, message %q, id 0", *se, code, message)
+	}
+}
+
+// TestReaderReportsClusterlessExceptionFirst covers a failure as the only content:
+// there is no fragment to hand over, so Next returns the error itself, and it stays
+// sticky through Close.
+func TestReaderReportsClusterlessExceptionFirst(t *testing.T) {
+	r := NewReader(bytes.NewReader(clusterlessDoc(0x10, exceptionTags("404", "Fragment not found")...)))
+
+	numbers, err := readStream(t, r)
+	if len(numbers) != 0 {
+		t.Fatalf("delivered fragments %v, want none", numbers)
+	}
+	assertStreamError(t, err, "404", "Fragment not found")
+
+	if _, _, e := r.Next(); e != err {
+		t.Fatalf("Next after the failure = %v, want the sticky %v", e, err)
+	}
+	if e := r.Close(); e != nil {
+		t.Fatalf("Close: %v", e)
+	}
+	if _, _, e := r.Next(); e != err {
+		t.Fatalf("Next after Close = %v, want the sticky %v", e, err)
+	}
+}
+
+// TestReaderReportsClusterlessExceptionAfterFragments checks that the fragments
+// before a clusterless failure arrive first, in order, and the failure follows.
+func TestReaderReportsClusterlessExceptionAfterFragments(t *testing.T) {
+	raw := ebmltest.Concat(
+		testSegment(0x10, "100", ""),
+		testSegment(0x20, "101", ""),
+		clusterlessDoc(0x30, exceptionTags("404", "Fragment not found")...),
+	)
+	r := NewReader(bytes.NewReader(raw))
+
+	numbers, err := readStream(t, r)
+	if want := []string{"100", "101"}; !slices.Equal(numbers, want) {
+		t.Fatalf("delivered fragments %v, want %v", numbers, want)
+	}
+	assertStreamError(t, err, "404", "Fragment not found")
+
+	if _, _, e := r.Next(); e != err {
+		t.Fatalf("Next after the failure = %v, want the sticky %v", e, err)
+	}
+}
+
+// TestReaderReportsClusterBearingExceptionAfterItsFragment checks the ordering the
+// Cluster-bearing case shares with GetMedia's ERROR_CODE: the fragment comes first,
+// with its failure readable from Metadata, and the error follows on the next call.
+func TestReaderReportsClusterBearingExceptionAfterItsFragment(t *testing.T) {
+	r := NewReader(bytes.NewReader(exceptionClusterDoc(0x10, exceptionTags("404", "Fragment not found")...)))
+
+	f, m, err := r.Next()
+	if err != nil {
+		t.Fatalf("first Next: %v, want the fragment carrying the failure", err)
+	}
+	if f == nil || f.Cluster == nil {
+		t.Fatal("first Next did not hand over the Cluster-bearing fragment")
+	}
+	if m.Err() == nil {
+		t.Fatal("Metadata.Err() = nil on the fragment carrying the exception tags")
+	}
+
+	_, _, err = r.Next()
+	assertStreamError(t, err, "404", "Fragment not found")
+	if _, _, e := r.Next(); e != err {
+		t.Fatalf("Next after the failure = %v, want the sticky %v", e, err)
+	}
+}
+
+// TestReaderSkipsCleanClusterlessDocuments checks that a document with no Cluster and
+// no failure is never returned and does not end the stream: the fragments on either
+// side of it arrive, then io.EOF.
+func TestReaderSkipsCleanClusterlessDocuments(t *testing.T) {
+	raw := ebmltest.Concat(
+		testSegment(0x10, "100", ""),
+		clusterlessDoc(0x20, tagNode("ContactId", "x")),
+		testSegment(0x30, "101", ""),
+	)
+	numbers, err := readStream(t, NewReader(bytes.NewReader(raw)))
+	if want := []string{"100", "101"}; !slices.Equal(numbers, want) {
+		t.Fatalf("delivered fragments %v, want %v", numbers, want)
+	}
+	if err != io.EOF {
+		t.Fatalf("Next ended with %v, want io.EOF", err)
+	}
+}
+
+// TestReaderCleanClusterlessOnlyInputIsEOF covers the input that is nothing but a
+// clean clusterless document.
+func TestReaderCleanClusterlessOnlyInputIsEOF(t *testing.T) {
+	r := NewReader(bytes.NewReader(clusterlessDoc(0x10, tagNode("ContactId", "x"))))
+	numbers, err := readStream(t, r)
+	if len(numbers) != 0 || err != io.EOF {
+		t.Fatalf("got %v and %v, want no fragments and io.EOF", numbers, err)
+	}
+}
+
+// TestReaderCallerCannotDisableClusterlessReporting checks that a caller's own
+// assembler options do not stop the failure being reported.
+func TestReaderCallerCannotDisableClusterlessReporting(t *testing.T) {
+	raw := ebmltest.Concat(
+		testSegment(0x10, "100", ""),
+		clusterlessDoc(0x20, exceptionTags("404", "Fragment not found")...),
+	)
+	r := NewReader(bytes.NewReader(raw), WithAssemblerOptions(
+		fragment.WithMetadataComplete(
+			func(*fragment.Fragment, parser.ElementID) bool { return true },
+		),
+	))
+	numbers, err := readStream(t, r)
+	if want := []string{"100"}; !slices.Equal(numbers, want) {
+		t.Fatalf("delivered fragments %v, want %v", numbers, want)
+	}
+	assertStreamError(t, err, "404", "Fragment not found")
+}
+
+// TestReaderClusterlessExceptionSplitInvariant reads the same input through a
+// one-byte source and requires the same fragments and the same failure.
+func TestReaderClusterlessExceptionSplitInvariant(t *testing.T) {
+	raw := ebmltest.Concat(
+		testSegment(0x10, "100", ""),
+		testSegment(0x20, "101", ""),
+		clusterlessDoc(0x30, exceptionTags("404", "Fragment not found")...),
+	)
+	whole, wholeErr := readStream(t, NewReader(bytes.NewReader(raw)))
+	split, splitErr := readStream(t, NewReader(oneByteReader{r: bytes.NewReader(raw)}))
+	if !slices.Equal(whole, split) {
+		t.Fatalf("fragments differ: %v whole, %v split", whole, split)
+	}
+	assertStreamError(t, wholeErr, "404", "Fragment not found")
+	assertStreamError(t, splitErr, "404", "Fragment not found")
+}
+
+// TestReaderTruncatedClusterlessDocument cuts a clusterless document inside an
+// element that follows its completed Tags. The assembler hands the clusterless
+// fragment over with the structural error, so the Reader must process it first: an
+// error in its tags wins, and a clean one is skipped so the structural error follows.
+func TestReaderTruncatedClusterlessDocument(t *testing.T) {
+	// The first two bytes of a Cluster ID, with the rest of the ID never arriving.
+	partialCluster := []byte{0x1F, 0x43}
+
+	t.Run("error in tags", func(t *testing.T) {
+		raw := append(clusterlessDoc(0x10, exceptionTags("404", "Fragment not found")...), partialCluster...)
+		numbers, err := readStream(t, NewReader(bytes.NewReader(raw)))
+		if len(numbers) != 0 {
+			t.Fatalf("delivered fragments %v, want none", numbers)
+		}
+		assertStreamError(t, err, "404", "Fragment not found")
+	})
+
+	t.Run("clean tags", func(t *testing.T) {
+		raw := append(clusterlessDoc(0x10, tagNode("ContactId", "x")), partialCluster...)
+		numbers, err := readStream(t, NewReader(bytes.NewReader(raw)))
+		if len(numbers) != 0 {
+			t.Fatalf("delivered fragments %v, want none", numbers)
+		}
+		if err == nil || err == io.EOF {
+			t.Fatalf("Next ended with %v, want the structural error reported", err)
+		}
+		var se *StreamError
+		if errors.As(err, &se) {
+			t.Fatalf("Next ended with %v, want the structural error, not a stream error", err)
+		}
+	})
 }
